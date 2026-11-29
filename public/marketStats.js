@@ -56,6 +56,8 @@ function _overview(subset, prices, volume) {
   }
   const n = prices.length;
   const median = _median(prices);
+  // 大盘均价是价格类指标：只用 prices（调用方已保证只含正价）。**勿用 volume / n**——volume 是含负价的成交额，与正价个数 n 口径不一致会把均价算低
+  const posVolume = prices.reduce(function (s2, v) { return s2 + v; }, 0);
   // 集中度：top10 买家额占比 + HHI（复用 buyers 额 map，无需重扫 subset）
   const bvArr = Object.values(buyers).sort(function (a, b) { return b - a; });
   const bvTotal = bvArr.reduce(function (s, v) { return s + v; }, 0) || 1;
@@ -76,7 +78,7 @@ function _overview(subset, prices, volume) {
     uniqueSellers: Object.keys(sellers).length,
     totalVolume: volume,
     uniqueCards: Object.keys(cards).length,
-    avgPrice: n ? volume / n : 0,
+    avgPrice: n ? posVolume / n : 0,
     medianPrice: median,
     rangeStart: Number.isFinite(minMs) ? _dateStr(minMs) : '',
     rangeEnd: Number.isFinite(maxMs) ? _dateStr(maxMs) : '',
@@ -123,15 +125,17 @@ function _timeseries(subset, prices, today) {
   const hourlyByCat = []; for (let i = 0; i < 24; i++) hourlyByCat.push({});
   for (let i = 0; i < subset.length; i++) {
     const tr = subset[i];
-    const p = Number(tr.price);
+    const p = tradePrice(tr);
     const pv = Number.isFinite(p) ? p : 0;
+    const isPos = p > 0;
     const cat = tr.provenance === 'mech' ? 'MECH' : (tr.rarity || 'N');
     const ms = _mkMs(tr.tradedAt);
     if (Number.isFinite(ms)) {
       const ds = _dateStr(ms);
-      if (!dayMap[ds]) dayMap[ds] = { count: 0, volume: 0, byCat: {} };
+      if (!dayMap[ds]) dayMap[ds] = { count: 0, volume: 0, posVol: 0, posCnt: 0, byCat: {} };
       dayMap[ds].count++;
-      if (Number.isFinite(p)) dayMap[ds].volume += p;
+      if (Number.isFinite(p)) dayMap[ds].volume += p;            // 日成交额/笔数：负价如实计入
+      if (isPos) { dayMap[ds].posVol += p; dayMap[ds].posCnt++; }  // 日均价：只取正价
       const dc = dayMap[ds].byCat;
       if (!dc[cat]) dc[cat] = { count: 0, volume: 0 };
       dc[cat].count++; dc[cat].volume += pv;
@@ -146,7 +150,7 @@ function _timeseries(subset, prices, today) {
   }
   const rawDaily = Object.keys(dayMap).sort().map(function (ds) {
     const d = dayMap[ds];
-    return { date: ds, count: d.count, volume: d.volume, avgPrice: d.count ? d.volume / d.count : 0, byCat: d.byCat };
+    return { date: ds, count: d.count, volume: d.volume, posVol: d.posVol, posCnt: d.posCnt, avgPrice: d.posCnt ? d.posVol / d.posCnt : 0, byCat: d.byCat };   // avgPrice=价格类指标只取正价；volume/count 如实
   });
   const daily = _fillEmptyDays(rawDaily, today);  // 补空白天（柱状图连续）；trend 仍用 rawDaily 口径不受干扰
   // 价格分布：分位（Math.min 防越界）+ 总体标准差 + 对数直方图
@@ -161,8 +165,8 @@ function _timeseries(subset, prices, today) {
     const last7 = rawDaily.slice(-7), prev7 = rawDaily.slice(-14, -7);
     const sum = function (arr, k) { return arr.reduce(function (s, d) { return s + d[k]; }, 0); };
     const vol7 = sum(last7, 'count'), volPrev7 = sum(prev7, 'count') || 0;
-    const price7 = sum(last7, 'volume') / (sum(last7, 'count') || 1);
-    const pricePrev7 = sum(prev7, 'volume') / (sum(prev7, 'count') || 1);
+    const price7 = sum(last7, 'posVol') / (sum(last7, 'posCnt') || 1);        // 7 日均价：只取正价
+    const pricePrev7 = sum(prev7, 'posVol') / (sum(prev7, 'posCnt') || 1);
     trend = {
       vol7: vol7, volPrev7: volPrev7, price7: price7, pricePrev7: pricePrev7,
       tradeDeltaPct: volPrev7 ? (vol7 - volPrev7) / volPrev7 : 0,
@@ -177,11 +181,29 @@ function _timeseries(subset, prices, today) {
   };
 }
 
+// 两条口径，别混：
+//  isDirtyTrade —— 脏记录 = price 非数值（无价可算）。市场数据各入口一律剔除。
+//  tradePrice   —— 取价格（脏记录返回 NaN）；配合 >0 判断即「正价成交」。
+// **负价成交是真实数据**（用户 2026-11-29 查 API 记录确认，实测 -1524321 / -1），照常计入总额、笔数、列表、买卖家份额；
+// 只排除在「价格类指标」之外（均价/中位/分位/标准差/直方图/矩阵 avgPrice·median/最贵榜/环比）——对数刻度下负数无位置，
+// 且一条 -152 万会把均价拉得没有参考意义。曾把 ≤0 一律当脏剔除（方案 A），用户拍板改为本口径（方案二）。
+// 崩溃事故：负价排序后成 prices[0]，_priceHistogram 下界 log10(负数)=NaN → 桶下标 NaN → out[NaN].count 崩，整页打不开。
+function tradePrice(tr) {
+  if (!tr || tr.price == null || tr.price === '') return NaN;
+  return Number(tr.price);
+}
+function isDirtyTrade(tr) {
+  return !Number.isFinite(tradePrice(tr));
+}
+
 // 价格对数直方图：6 桶（lo= floor(log10 min), hi= ceil(log10 max)），label 由 dashboard 格式化。
 function _priceHistogram(prices) {
   if (!prices.length) return [];
-  const lo = Math.floor(Math.log10(prices[0] || 1));
-  const hi = Math.ceil(Math.log10(prices[prices.length - 1] || 1));
+  // 防御纵深：只取正价（调用方 prices 已只含正价；此处兜底防外部直接调用——log10(≤0)=NaN 会让桶下标 NaN → out[NaN] 崩）
+  const pos = prices.filter(function (p) { return p > 0; });
+  if (!pos.length) return [];
+  const lo = Math.floor(Math.log10(pos[0]));
+  const hi = Math.ceil(Math.log10(pos[pos.length - 1]));
   const buckets = 6, span = Math.max(1, (hi - lo) || 1), step = span / buckets;
   const out = Array.from({ length: buckets }, function (_, i) {
     return { count: 0, volume: 0, lo: Math.round(Math.pow(10, lo + i * step)), hi: Math.round(Math.pow(10, lo + (i + 1) * step)) };
@@ -218,7 +240,8 @@ function _leaderRarity(subset) {
     if (!r) continue;
     const ms = _mkMs(tr.tradedAt);
     if (!Number.isFinite(ms)) continue;
-    const p = Number(tr.price); const pv = Number.isFinite(p) ? p : 0;
+    const pv = tradePrice(tr);
+    if (!(pv > 0)) continue;   // 7 日均价是价格类指标：只取正价
     if (!rMap[r]) rMap[r] = { lastVol: 0, lastCnt: 0, prevVol: 0, prevCnt: 0 };
     if (ms > cut7) { rMap[r].lastVol += pv; rMap[r].lastCnt++; }
     else if (ms > cut14) { rMap[r].prevVol += pv; rMap[r].prevCnt++; }
@@ -237,20 +260,22 @@ function _leaderRarity(subset) {
 
 // 卡视角排行：topExpensive、cardMap→topHot/topVolume、filmMap→topCirculation
 function _cardRanks(subset) {
-  const topExpensive = subset.slice().sort(function (a, b) { return (Number(b.price) || 0) - (Number(a.price) || 0); });
+  const topExpensive = subset.filter(function (tr) { return tradePrice(tr) > 0; }).sort(function (a, b) { return tradePrice(b) - tradePrice(a); });   // 最贵榜是价格类指标：只取正价
   const cardMap = {};
   for (let i = 0; i < subset.length; i++) {
     const tr = subset[i];
     const cid = String(tr.cardId);
     if (cid === 'undefined' || cid === '') continue;
-    if (!cardMap[cid]) cardMap[cid] = { cardId: cid, filmId: tr.filmId, filmName: tr.filmName, poster: tr.poster, rarity: tr.rarity, title: tr.title, year: tr.year, trades: 0, volume: 0, times: [] };
+    if (!cardMap[cid]) cardMap[cid] = { cardId: cid, filmId: tr.filmId, filmName: tr.filmName, poster: tr.poster, rarity: tr.rarity, title: tr.title, year: tr.year, trades: 0, volume: 0, posVol: 0, posCnt: 0, times: [] };
     cardMap[cid].trades++;
-    const pp = Number(tr.price); if (Number.isFinite(pp)) cardMap[cid].volume += pp;
+    const pp = tradePrice(tr); if (Number.isFinite(pp)) cardMap[cid].volume += pp;   // volume=成交额：负价如实计入（排行用）
+    if (pp > 0) { cardMap[cid].posVol += pp; cardMap[cid].posCnt++; }                  // avgPrice=价格类指标：只取正价
     const _ms = _mkMs(tr.tradedAt); if (Number.isFinite(_ms)) cardMap[cid].times.push(_ms);
   }
   const cardArr = Object.keys(cardMap).map(function (k) {
     const c = cardMap[k];
-    c.avgPrice = c.trades ? c.volume / c.trades : 0;
+    c.avgPrice = c.posCnt ? c.posVol / c.posCnt : 0;   // 价格类指标：只取正价（负价成交不计入均价）
+    delete c.posVol; delete c.posCnt;
     // 流动性：日均（trades/跨度天数，单笔 span=1）+ 间隔中位数（单笔=null）
     c.times = c.times.filter(Number.isFinite).sort(function (a, b) { return a - b; });
     const ts = c.times;
@@ -292,7 +317,7 @@ function _cardRanks(subset) {
     if (tr.provenance === 'mech') continue;   // 机制卡不计入稀有度矩阵（归 mechMatrix）
     const r = tr.rarity; if (!r) continue;
     if (!rMap[r]) rMap[r] = [];
-    const p = Number(tr.price); if (Number.isFinite(p)) rMap[r].push(p);
+    const p = tradePrice(tr); if (p > 0) rMap[r].push(p);   // 矩阵是价格类指标：只取正价（负价成交不参与 avgPrice/median）
   }
   const rarityMatrix = (typeof RARITIES !== 'undefined' ? RARITIES : Object.keys(rMap))
     .filter(function (r) { return rMap[r]; })
@@ -312,7 +337,7 @@ function _cardRanks(subset) {
     var mtype = (typeof fid === 'string' && fid.indexOf('mech:') === 0) ? fid.slice(5) : '';
     if (!mtype) continue;
     if (!mMap[mtype]) mMap[mtype] = [];
-    var pp = Number(tr2.price); if (Number.isFinite(pp)) mMap[mtype].push(pp);
+    var pp = tradePrice(tr2); if (pp > 0) mMap[mtype].push(pp);   // 同上：只取正价
   }
   var mechMatrix = _MECH_TYPES.filter(function (t) { return mMap[t]; }).map(function (t) {
     var ps2 = mMap[t].slice().sort(function (a, b) { return a - b; });
@@ -327,24 +352,28 @@ function _peopleRanks(subset) {
   const buyerMap = {}, sellerMap = {};
   for (let i = 0; i < subset.length; i++) {
     const tr = subset[i];
-    const pp = Number(tr.price); const pv = Number.isFinite(pp) ? pp : 0;
+    const pp = tradePrice(tr); const pv = Number.isFinite(pp) ? pp : 0;
+    const isPos = pp > 0;
     if (tr.buyerId != null) {
       const bid = String(tr.buyerId);
-      if (!buyerMap[bid]) buyerMap[bid] = { id: bid, trades: 0, volume: 0 };
-      buyerMap[bid].trades++; buyerMap[bid].volume += pv;
+      if (!buyerMap[bid]) buyerMap[bid] = { id: bid, trades: 0, volume: 0, posVol: 0, posCnt: 0 };
+      buyerMap[bid].trades++; buyerMap[bid].volume += pv;   // volume=成交额（排行/份额）：负价如实计入
+      if (isPos) { buyerMap[bid].posVol += pp; buyerMap[bid].posCnt++; }
     }
     if (tr.sellerId != null) {
       const sid = String(tr.sellerId);
-      if (!sellerMap[sid]) sellerMap[sid] = { id: sid, trades: 0, volume: 0, volumeNet: 0 };
+      if (!sellerMap[sid]) sellerMap[sid] = { id: sid, trades: 0, volume: 0, volumeNet: 0, posVol: 0, posCnt: 0 };
       sellerMap[sid].trades++; sellerMap[sid].volume += pv;
+      if (isPos) { sellerMap[sid].posVol += pp; sellerMap[sid].posCnt++; }
       // volumeNet = 扣税后实收（fee 有值用 fee；缺失兜底按 挂单价/1.05 口径，同 netOf）——供「我的市场画像」净盈亏用，
       // 与交易记录/用户画像（mytrades 扣税口径）统一；volume 保持市场成交额语义（排行/份额用）
       const fv = (tr.fee != null && tr.fee !== '') ? Number(tr.fee) : NaN;
       sellerMap[sid].volumeNet += Number.isFinite(fv) ? (pv - fv) : pv / 1.05;
     }
   }
-  const buyerArr = Object.keys(buyerMap).map(function (k) { const b = buyerMap[k]; b.avgPrice = b.trades ? b.volume / b.trades : 0; return b; });
-  const sellerArr = Object.keys(sellerMap).map(function (k) { const s = sellerMap[k]; s.avgPrice = s.trades ? s.volume / s.trades : 0; return s; });
+  // avgPrice=价格类指标：只取正价（负价成交不计入）；volume/volumeNet 保持成交额语义（含负价）
+  const buyerArr = Object.keys(buyerMap).map(function (k) { const b = buyerMap[k]; b.avgPrice = b.posCnt ? b.posVol / b.posCnt : 0; delete b.posVol; delete b.posCnt; return b; });
+  const sellerArr = Object.keys(sellerMap).map(function (k) { const s = sellerMap[k]; s.avgPrice = s.posCnt ? s.posVol / s.posCnt : 0; delete s.posVol; delete s.posCnt; return s; });
   return { buyers: buyerArr, sellers: sellerArr };
 }
 
@@ -405,7 +434,7 @@ function _relations(subset) {
 // 聚合 tradeHistory → summary。filter=null 不过滤；否则 { rarities:Set, provenances:Set, titles:Set, dateFrom:'YYYY-MM-DD', dateTo:'YYYY-MM-DD' }
 // 内部按职责拆 5 子函数：_overview / _timeseries / _cardRanks / _peopleRanks / _relations。
 function computeMarketSummary(trades, filter, today) {
-  const all = Array.isArray(trades) ? trades : [];
+  const all = (Array.isArray(trades) ? trades : []).filter(function (tr) { return !isDirtyTrade(tr); });   // 入口剔脏，下游 5 子函数天然干净
   const subset = filter ? all.filter(function (tr) {
     if (filter.rarities && filter.rarities.size) {
       if (tr.provenance === 'mech') return false;   // 机制卡有稀有度但归「来源」筛选管，不参与稀有度筛选（对齐 _cardRanks 稀有度矩阵口径）
@@ -422,8 +451,9 @@ function computeMarketSummary(trades, filter, today) {
   const prices = [];
   let volume = 0;
   for (let i = 0; i < subset.length; i++) {
-    const p = Number(subset[i].price);
-    if (Number.isFinite(p)) { volume += p; prices.push(p); }
+    const p = tradePrice(subset[i]);
+    if (Number.isFinite(p)) volume += p;          // 总成交额：负价如实计入
+    if (p > 0) prices.push(p);                    // 价格类指标（均价/中位/分位/直方图）只取正价
   }
   prices.sort(function (a, b) { return a - b; });
   return Object.assign({},
@@ -527,7 +557,7 @@ function analyzeMarket(sum) {
 
 // 从全量提取可选筛选值（不受当前筛选影响，供 chips）
 function extractFacets(trades) {
-  const all = Array.isArray(trades) ? trades : [];
+  const all = (Array.isArray(trades) ? trades : []).filter(function (tr) { return !isDirtyTrade(tr); });   // 剔脏（与 computeMarketSummary 同口径）
   const prov = {}, title = {};
   for (let i = 0; i < all.length; i++) {
     const tr = all[i];
@@ -559,7 +589,8 @@ function tradeDirection(rec, uid) {
 function filterTrades(hist, filter, search, dir) {
   // search 为纯数字（uid）时，方向判定相对该 uid 角色（B3）；否则 uid=null 走原 order 逻辑
   var uid = (search && /^\d+$/.test(search)) ? search : null;
-  return hist.filter(function (r) {
+  return (Array.isArray(hist) ? hist : []).filter(function (r) {
+    if (isDirtyTrade(r)) return false;   // 剔脏（负价/非数值），列表与聚合口径一致
     if (filter) {
       if (filter.rarities && filter.rarities.size) {
         if (r.provenance === 'mech') return false;   // 机制卡归「来源」筛选管，不参与稀有度筛选（与 computeMarketSummary 一致）
@@ -586,5 +617,5 @@ function filterTrades(hist, filter, search, dir) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { computeMarketSummary: computeMarketSummary, analyzeMarket: analyzeMarket, extractFacets: extractFacets, tradeDirection: tradeDirection, filterTrades: filterTrades };
+  module.exports = { computeMarketSummary: computeMarketSummary, analyzeMarket: analyzeMarket, extractFacets: extractFacets, tradeDirection: tradeDirection, filterTrades: filterTrades, isDirtyTrade: isDirtyTrade };
 }

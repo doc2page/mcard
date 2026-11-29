@@ -2469,7 +2469,7 @@ function _rptBuildHtml(sum, a, total, genTime, logoUrl) {
     + '<footer>' + t('report.footer') + '</footer></body></html>';
 }
 function openMarketReport() {
-  const all = (state && state.marketHistory) || [];
+  const all = ((state && state.marketHistory) || []).filter(function (tr) { return !isDirtyTrade(tr); });   // 源头剔脏（price 非数值），与 renderMarketData 同口径
   if (!all.length) { showToast(t('marketData.empty') || '暂无成交数据', 'error'); return; }
   const now = new Date();
   const today = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
@@ -2591,6 +2591,12 @@ function fmtPrice(n) {
   if (abs < 1e6) return Math.round(n / 1e3) + 'K';
   if (abs < 1e9) return (n / 1e6).toFixed(abs < 1e7 ? 1 : 0) + 'M';
   return (n / 1e9).toFixed(1) + 'B';
+}
+// 均价展示：笔数 > 0 但均价为 0 = 该对象只有负价/0 价成交、没有可算的均价（负价不计入价格类指标，见 marketStats.js tradePrice 注释）
+// → 返回 NaN 让 fmtPrice 显示「—」，避免显示成一个像真实成交的 0。笔数 = 0 也显示「—」（无成交无均价）。
+// 仅用于卡视角/人视角/我的市场画像这类可能含负价成交的对象；稀有度/机制矩阵只收正价，均价恒可算，无需过此函数。
+function avgPriceOrNa(avg, trades) {
+  return (Number(trades) > 0 && Number(avg) > 0) ? avg : NaN;
 }
 
 // SVG 元素 helper（createElementNS；折线图用，保持无 innerHTML 风格）
@@ -2865,7 +2871,7 @@ function renderMarketData() {
   box.style.display = '';
   _mdSaveRankScroll(box);
   box.replaceChildren();
-  const hist = (state && state.marketHistory) || [];
+  const hist = ((state && state.marketHistory) || []).filter(function (tr) { return !isDirtyTrade(tr); });   // 源头剔脏（price 非数值）；负价是真实成交保留，下游总数/列表/聚合口径一致
   const rs = $('resultSummary');
   if (rs) rs.replaceChildren(
     el('span', { text: t('marketData.title') + ' · ' }),
@@ -3599,7 +3605,7 @@ function buildMarketRankRow(item, i) {
   } else if (mdCardRankTab === 'volume') {
     append(val,
       el('div', { cls: 'md-rank-primary', text: fmtPrice(item.volume || 0) }),
-      el('div', { cls: 'md-rank-sub', text: t('marketData.rankTrades', { n: item.trades || 0 }) + ' · ' + fmtPrice(item.avgPrice || 0) + ' · ' + _mdLiq(item) })
+      el('div', { cls: 'md-rank-sub', text: t('marketData.rankTrades', { n: item.trades || 0 }) + ' · ' + fmtPrice(avgPriceOrNa(item.avgPrice, item.trades)) + ' · ' + _mdLiq(item) })
     );
   } else { // circulation：片级（filmMap 派生），无 avgPerDay/intervalMedian，不加流动性后缀避免「日均0.0」误导
     append(val,
@@ -3623,7 +3629,7 @@ function buildPeopleRankRow(item, i, myId) {
   name.onclick = function () { mdPeopleSearch = String(item.id); renderMarketData(); };
   append(main,
     name,
-    el('div', { cls: 'md-rank-meta', text: t('marketData.kpiAvg') + ' ' + fmtPrice(item.avgPrice || 0) })
+    el('div', { cls: 'md-rank-meta', text: t('marketData.kpiAvg') + ' ' + fmtPrice(avgPriceOrNa(item.avgPrice, item.trades)) })
   );
   const val = el('div', { cls: 'md-rank-val' });
   append(val,
@@ -3823,7 +3829,7 @@ function buildMyProfile(sum) {
         el('div', { cls: 'mp-col-h', text: t('marketData.buyCol') }),
         mpRow(t('marketData.rankBuyerCount'), String(buyer.trades != null ? buyer.trades : '—')),
         mpRow(t('marketData.rankBuyerVolume'), fmtPrice(buyer.volume || 0)),
-        mpRow(t('marketData.buyAvg'), fmtPrice(buyer.avgPrice || 0)));
+        mpRow(t('marketData.buyAvg'), fmtPrice(avgPriceOrNa(buyer.avgPrice, buyer.trades))));
       pair.appendChild(bc);
     }
     if (seller) {
@@ -3832,7 +3838,7 @@ function buildMyProfile(sum) {
         el('div', { cls: 'mp-col-h', text: t('marketData.sellCol') }),
         mpRow(t('marketData.rankSellerCount'), String(seller.trades != null ? seller.trades : '—')),
         mpRow(t('marketData.rankSellerVolume'), fmtPrice(seller.volume || 0)),
-        mpRow(t('marketData.sellAvg'), fmtPrice(seller.avgPrice || 0)));
+        mpRow(t('marketData.sellAvg'), fmtPrice(avgPriceOrNa(seller.avgPrice, seller.trades))));
       pair.appendChild(sc);
     }
     box.appendChild(pair);
