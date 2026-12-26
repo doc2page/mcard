@@ -44,6 +44,9 @@ const DEFAULT_STATE = {
   inventoryFetchedAt: 0,
 };
 
+// 瞬时态：只在进程内有意义，update 时写了它们不落盘（SSE 照常推送）
+const TRANSIENT_KEYS = new Set(['isRoundRunning', 'round', 'refreshRequested']);
+
 export function createState({ store }) {
   const loaded = store.loadState();
   let state = loaded ? mergeDefaults(loaded) : structuredClone(DEFAULT_STATE);
@@ -56,13 +59,16 @@ export function createState({ store }) {
   }
 
   return {
-    getState() { return structuredClone(state); },
+    // 浅拷贝：顶层各 key 的值与活 state 共享引用，不克隆。安全前提：写入一律「整体替换」（update 传新值），
+    // 拿到副本后不得就地改其内部（要改先 slice / Object.assign 出新值）；唯一就地改写口是 mutate。
+    // 曾用 structuredClone：state 15MB 时一次 261ms（容器实测），每个 M-TEAM 请求取 apiBase/proxy/apiKey 要 3 次 = 0.78s 主线程阻塞。
+    getState() { return Object.assign({}, state); },
     // 原子读改写：fn 直接在活 state[key] 上修改（不经 getState 副本），同步执行无并发窗口。
     // 「getState 副本 → 改 → update 写回」模式在多写源并发时会互相覆盖丢更新
     // （如 dropStats：采集 feed 增量与手动导入同时进行，后写覆盖先写）。双写源的 key 一律用 mutate。
     mutate(key, fn) {
       fn(state[key]);
-      store.saveState(state);
+      store.saveState(state, [key]);
       const evt = { type: 'state', patch: { [key]: state[key] } };
       for (const cb of subscribers) cb(evt);
     },
@@ -74,7 +80,10 @@ export function createState({ store }) {
           state[k] = patch[k];
         }
       }
-      store.saveState(state);
+      // 只写 patch 里出现的非瞬时 key（store 按 key 分行存）：瞬时态（进程内才有意义，启动时重置，见 server.js createStoreState）
+      // 不落盘——一轮市场刷新这类更新十来次；市场数据那 12MB 也只在它自己更新时才写
+      const saved = Object.keys(patch).filter((k) => !TRANSIENT_KEYS.has(k));
+      if (saved.length) store.saveState(state, saved);
       const evt = { type: 'state', patch };
       for (const cb of subscribers) cb(evt);
     },

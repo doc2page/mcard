@@ -23,8 +23,8 @@ function todayStr() {
 // 启动重算 dropStats/cardLog summary（对齐 background.js:79-91 的启动逻辑）
 function createStoreState(store) {
   const state = createState({ store });
-  // 运行锁是进程内瞬时态，绝不跨重启保留——上次崩溃残留的 isRoundRunning:true 会持久化进 db，重启后让 triggerRefreshRound 永远走 queued 分支、市场采集再也不触发
-  state.update({ isRoundRunning: false, round: null });
+  // 运行锁是进程内瞬时态，绝不跨重启保留（也不落盘，见 state.js TRANSIENT_KEYS）——上次崩溃残留的 isRoundRunning:true 会让 triggerRefreshRound 永远走 queued 分支、市场采集再也不触发
+  state.update({ isRoundRunning: false, round: null, refreshRequested: false });
   (async () => {
     try {
       const st = state.getState();
@@ -97,7 +97,7 @@ export function createServer({ dbPath = 'data/mcard.db', port } = {}) {
 }
 
 if (fileURLToPath(import.meta.url) === process.argv[1]) {
-  const { server, store } = createServer();
+  const { server, store, state } = createServer();
   console.log('[mcard] server started');
   // 优雅退出：docker stop/restart 发 SIGTERM → 停止接受新连接 → 关 SQLite（WAL 落盘）→ 退出。
   // SSE 长连接会挂住 server.close 回调，5s 兜底强退（快于 docker 默认 10s SIGKILL）。
@@ -106,6 +106,9 @@ if (fileURLToPath(import.meta.url) === process.argv[1]) {
     if (_closing) return;
     _closing = true;
     console.log('[mcard] shutting down (' + sig + ')...');
+    // 旧格式快照：1.8.2 起状态按 key 分行存，旧版本镜像只会读 state 表那一行——写一份，回滚到旧镜像不丢升级后的改动。
+    // 必须现在写：有浏览器连着时 server.close 的回调要等到 5s 强退才轮到
+    try { store.saveLegacySnapshot(state.getState()); } catch (e) { console.warn('[mcard] legacy snapshot failed', e); }
     server.close(() => {
       try { store.close(); } catch (e) { /* db 已关闭 */ }
       process.exit(0);

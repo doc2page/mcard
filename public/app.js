@@ -223,17 +223,35 @@ function applyPatch(patch) {
   }
 }
 
+// 全量拉 state。响应是请求发出那一刻的快照：大 state 传输+解析要几百 ms 到数秒，这期间到达的 SSE patch 会被「state = 快照」
+// 吞掉（该数据停在旧值，直到下次更新）——拉取期间到达的 patch 先记下，快照落地后重放。拉取失败/超时（send 返 null）保留现有 state。
+var _pullSeq = 0, _pullApplied = 0, _pullLate = null;   // _pullLate：最新一次拉取期间到达的 patch
+async function pullState() {
+  var seq = ++_pullSeq, late = [];
+  _pullLate = late;
+  try {
+    var s = await send({ type: 'GET_STATE' });
+    if (s && seq > _pullApplied) {   // 并发拉取时晚发出的快照更新：更早发出的那份晚回来就不落地，免得盖掉新的
+      state = s;
+      _pullApplied = seq;
+      late.forEach(applyPatch);
+    }
+    return state;
+  } finally { if (_pullLate === late) _pullLate = null; }
+}
+
 // SSE：后端 state 变更推送。增量合并 patch → renderAll/renderLive（采集落盘即触发，不再拉全量 /api/state）。
 const es = new EventSource('/events');
 let esOpenedOnce = false;
 es.addEventListener('open', () => {
   if (!esOpenedOnce) { esOpenedOnce = true; return; }  // 首次 open：init 已拉全量，跳过
   // 重连后校准：补回断线期间漏掉的 patch（罕见，仅连接中断恢复时触发一次）
-  send({ type: 'GET_STATE' }).then((s) => { state = s; renderAll(); splashReady(); }).catch(() => { splashReady(); });
+  pullState().then(() => { renderAll(); splashReady(); }).catch(() => { splashReady(); });
 });
 es.addEventListener('state', (e) => {
   let patch;
   try { patch = JSON.parse(e.data).patch || {}; } catch (err) { return; }
+  if (_pullLate) _pullLate.push(patch);   // 全量拉取进行中：记下，快照落地后重放（见 pullState）
   applyPatch(patch);  // 增量合并推送的 patch，不再每次拉全量 /api/state（采集时十几条 → 0）
   const keys = Object.keys(patch);
   if (keys.indexOf('config') !== -1) renderAll();
@@ -2329,7 +2347,7 @@ function openDropImportModal() {
     try {
       const r = await send({ type: 'IMPORT_DROPS', json: json });
       if (r && r.ok) {
-        state = await send({ type: 'GET_STATE' });  // 拉最新（summary/rangeStart 已后端重算），供完整性检查
+        await pullState();  // 拉最新（summary/rangeStart 已后端重算），供完整性检查
         renderAll();
         if (r.imported > 0) ta.value = '';
         const parts = [t('dropStats.importResult', { n: r.imported, skip: r.skipped, total: r.total })];
@@ -4399,7 +4417,7 @@ async function execBatchStep(step) {
     }
     if (step.kind === 'buy') {
       var _rar = step.params.rarity || (step.params.variant || {}).rarity || '';
-      var _monLimit = buyLimitOf(step.params.filmName, _rar);
+      var _monLimit = buyLimitOf(step.params.filmName, _rar, step.params.variant);
       var b = await send({ type: 'BUY_CARD', variant: step.params.variant, expectPrice: step.params.expectPrice, filmName: step.params.filmName, poster: step.params.poster, rarity: step.params.rarity, title: step.params.title, maxPrice: _monLimit, skipRefresh: true });
       var confirmed = !!(b && b.confirmed);
       var isUnfilled = !!(b && b.reason === 'unfilled' && !b.cancelFailed);  // 仅 open+cancel成功 才算"未成交"；cancel_failed/budget_*/buy_failed 都是真失败
@@ -5136,9 +5154,15 @@ function hasSearchTags() {
 // 勾选稀有度/称号 = 只要勾选项（无称号卡在勾称号时排除，同市场筛选语义）；都不勾 = 全要；每档最大价空 = 不限。
 function tagOf(tg) { return (tg && typeof tg === 'object') ? tg.name : tg; }
 
-// 购买阈值门：常规市场用全局 maxPriceByRarity；定向搜索模式所见即所得、所点即所要——不受常规阈值模板限制，
-// 改用该词条自己的 maxPrices（词条该档没设价 = 0 = 不限）。searchResults 非空 = 当前处于定向结果模式。
-function buyLimitOf(filmName, rarity) {
+// 购买阈值门：常规市场普通卡用全局 maxPriceByRarity，机制卡用 maxPriceByMech（按子类型，与 renderCards 过滤同口径）；
+// 定向搜索模式所见即所得、所点即所要——不受常规阈值模板限制，改用该词条自己的 maxPrices（词条该档没设价 = 0 = 不限）。
+// searchResults 非空 = 当前处于定向结果模式。
+// 机制卡不按名义稀有度查价：置顶免费符名义 SR，曾因此被 SR 档阈值拦下（提示超过阈值），而面板里它是「不限」。
+function buyLimitOf(filmName, rarity, variant) {
+  if (isMechCard(variant)) {   // 词条没有机制卡档位 = 不限
+    if (searchResults) return 0;
+    return Number(((state.config && state.config.maxPriceByMech) || {})[mechTypeOf(variant)]) || 0;
+  }
   if (searchResults) {
     const tag = (((state.config && state.config.searchTags) || []).find((tg) => tagOf(tg) === filmName));
     if (tag && typeof tag === 'object') return Number((tag.maxPrices || {})[rarity]) || 0;
@@ -5687,7 +5711,7 @@ async function onBuy(it) {
   let resp;
   try {
     const _rar = (it.rarity || (it.variant || {}).rarity || '');
-    const _monLimit = buyLimitOf(name, _rar);   // 定向模式所见即所得（词条价门），常规模式全局阈值
+    const _monLimit = buyLimitOf(name, _rar, it.variant);   // 定向模式所见即所得（词条价门），常规模式全局阈值（机制卡走机制卡档）
     resp = await send({ type: 'BUY_CARD', variant: it.variant, expectPrice: Number(price), filmName: name, poster: it.poster || '', rarity: _rar, title: (it.title || ''), maxPrice: _monLimit, skipRefresh: true });  // skipRefresh：与批量同模式，成交即返回
   } catch (e) {
     resp = { ok: false, reason: 'error' };
@@ -5728,7 +5752,7 @@ async function onRarityChange() {
   });
   const cfg = Object.assign({}, state.config || {}, { rarities: sel });
   await send({ type: 'SET_CONFIG', config: cfg });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderAll();
 }
 
@@ -5742,7 +5766,7 @@ async function onMechChange() {
   });
   const cfg = Object.assign({}, state.config || {}, { mechTypes: sel });
   await send({ type: 'SET_CONFIG', config: cfg });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderAll();
 }
 
@@ -5762,7 +5786,7 @@ async function onThresholdChange(e) {
     cfg.maxPriceByRarity = cur;
   }
   await send({ type: 'SET_CONFIG', config: cfg });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderLive();
 }
 
@@ -5772,7 +5796,7 @@ async function onPageSizePick(value) {
   });
   const cfg = Object.assign({}, state.config || {}, { listPageSize: value });
   await send({ type: 'SET_CONFIG', config: cfg });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderLive();
   triggerMarketRefresh();   // 改 pageSize 后立即刷新市场（有 tag → 重 search；统一入口：节流+按钮 spin 同步）
 }
@@ -5782,7 +5806,7 @@ async function onModePick(value) {
     b.classList.toggle('on', MODES[i] && MODES[i].value === value);
   });
   await send({ type: 'SET_CONFIG', config: Object.assign({}, state.config, { viewMode: value }) });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderLive();
 }
 
@@ -5979,7 +6003,7 @@ async function onPresetSave() {
   };
   if (idx >= 0) presets[idx] = entry; else presets.push(entry);
   await send({ type: 'SET_CONFIG', config: Object.assign({}, state.config, { presets }) });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   input.value = '';
   renderPresetList();
   showToast(idx >= 0 ? t('cfg.presetUpdated', { name: name }) : t('cfg.presetSaved', { name: name }));
@@ -5993,7 +6017,7 @@ async function onPresetLoad(preset) {
   if (preset.mechTypes) patch.mechTypes = preset.mechTypes.slice();
   if (preset.mechValues) patch.maxPriceByMech = Object.assign({}, preset.mechValues);
   await send({ type: 'SET_CONFIG', config: Object.assign({}, state.config, patch) });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderAll();
   showToast(t('cfg.presetLoaded', { name: preset.name }));
 }
@@ -6001,7 +6025,7 @@ async function onPresetLoad(preset) {
 async function onPresetDelete(name) {
   const presets = ((state.config && state.config.presets) || []).filter((p) => p.name !== name);
   await send({ type: 'SET_CONFIG', config: Object.assign({}, state.config, { presets }) });
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   renderPresetList();
   showToast(t('cfg.presetDeleted', { name: name }));
 }
@@ -6282,7 +6306,7 @@ function initTokenPanel() {
       saveBtn.disabled = false;
       if (r && r.ok) {
         field.readOnly = true;            // 退出编辑态，让 renderAll→renderLive→renderTokenPanel 刷新
-        state = await send({ type: 'GET_STATE' });
+        await pullState();
         document.body.classList.remove('no-token');
         apiKeyInvalidShown = false;  // 新 key 已保存，重置失效弹窗 guard
         renderAll();
@@ -6310,7 +6334,7 @@ function initTokenPanel() {
     siteSel.value = (state.config && state.config.webBase) || 'kp.m-team.cc';
     siteSel.addEventListener('change', async function () {
       await send({ type: 'SET_WEB_BASE', webBase: siteSel.value });
-      state = await send({ type: 'GET_STATE' });
+      await pullState();
       renderAll();   // 重绘 url 链接（用新 webBase）
     });
   }
@@ -6371,7 +6395,7 @@ function initTokenModal() {
       if (_tokenFocusRestore) { _tokenFocusRestore(); _tokenFocusRestore = null; }
       document.body.classList.remove('no-token');
       apiKeyInvalidShown = false;  // 新 key 已保存，重置失效弹窗 guard，下次失效可再弹
-      state = await send({ type: 'GET_STATE' });
+      await pullState();
       renderAll();
       triggerMarketRefresh(true);   // 验证后立即触发市场采集（refreshAll 的 ensure 前置慢、市场 startRound 排最后；先采一轮让市场尽快出卡；force 绕节流）
     } else {
@@ -6394,7 +6418,7 @@ function applyLabUrl() {
 
 // ---------- 启动 ----------
 (async () => {
-  state = await send({ type: 'GET_STATE' });
+  await pullState();
   initLang(state && state.config && state.config.lang);
   var _langBtn = document.getElementById('langBtn');
   if (_langBtn) _langBtn.addEventListener('click', function () { setLang(getI18nLang() === 'en' ? 'zh' : 'en'); });

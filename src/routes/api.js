@@ -5,9 +5,9 @@ export function createApiRouter({ state, collector, trader, mteam, version }) {
   const router = Router();
 
   router.get('/api/state', (_req, res) => {
-    const s = state.getState();
-    const safe = structuredClone(s);
-    if (safe.config) safe.config.apiKey = safe.config.apiKey ? '(set)' : '';
+    // getState 是浅拷贝：只把 config 这一层换掉来脱敏，其余与活 state 共享引用（随即只读序列化，不再整体克隆）
+    const safe = state.getState();
+    if (safe.config) safe.config = Object.assign({}, safe.config, { apiKey: safe.config.apiKey ? '(set)' : '' });
     res.json(safe);
   });
 

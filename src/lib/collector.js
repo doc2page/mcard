@@ -27,6 +27,14 @@ export function createCollector({ state, mteam, normalizers, stats }) {
   let lastInventoryFetchAt = 0;
   let _dropPromise = null;
 
+  // 强制刷新撞上进行中的抓取：进行中的那次早于触发本次刷新的操作（交易/兑换/手动点击），拿回的是旧数据，不能直接复用——
+  // 等它结束后补抓一次；同一次抓取期间的多个强制请求合并成一次（防连点放大请求）。非强制调用照旧复用进行中的那次。
+  // 实测：持有 880+ 张要翻 5 页，一次抓取数秒；进持有页后立刻兑换，兑换成功后的刷新撞上它，10 张卡迟迟不消失。
+  function rerunAfter(p, again) {
+    if (!p._rerun) p._rerun = p.catch(() => {}).then(again);
+    return p._rerun;
+  }
+
   async function fetchMarketList(rarity, pageSize) {
     const body = rarity === 'MECH'
       ? { pageNumber: 1, pageSize: 100, provenance: 'mech' }
@@ -133,21 +141,56 @@ export function createCollector({ state, mteam, normalizers, stats }) {
   //   stopMode 'incremental'：本页 0 新增即停（与本地衔接，适合历史增量，日常 1 页）；
   //   stopMode 'full'：只看拿全（total/空页），适合每次全量刷新的当前态数据。
   // mergeFn(items, total) 返回本页新增数（>0 表示有新数据）。
-  async function syncList(path, mergeFn, pageSize, stopMode, extraBody) {
+  // commitFn（可选）：翻页结束后调用一次（中途出错也调，已翻到的页不丢）——追加型合并用它把整轮累积的增量一次落盘推送。
+  async function syncList(path, mergeFn, pageSize, stopMode, extraBody, commitFn) {
     let page = 0, totalAdded = 0;
-    while (page < LIST_MAX_PAGES) {
-      page++;
-      const resp = await mtFetch(path, Object.assign({ pageNumber: page, pageSize: pageSize }, extraBody || {}));
-      if (!resp || resp.code !== '0' || !resp.data || !Array.isArray(resp.data.data)) break;
-      const items = resp.data.data;
-      const total = Number(resp.data.total) || 0;
-      const added = await mergeFn(items, total) || 0;
-      totalAdded += added;
-      if (!items.length) break;                              // 空页 = 拿全
-      if (stopMode === 'incremental' && !added) break;       // 衔接：本页全已在本地
-      if (total && page * pageSize >= total) break;          // 按 total 拿全
+    try {
+      while (page < LIST_MAX_PAGES) {
+        page++;
+        const resp = await mtFetch(path, Object.assign({ pageNumber: page, pageSize: pageSize }, extraBody || {}));
+        if (!resp || resp.code !== '0' || !resp.data || !Array.isArray(resp.data.data)) break;
+        const items = resp.data.data;
+        const total = Number(resp.data.total) || 0;
+        const added = await mergeFn(items, total) || 0;
+        totalAdded += added;
+        if (!items.length) break;                              // 空页 = 拿全
+        if (stopMode === 'incremental' && !added) break;       // 衔接：本页全已在本地
+        if (total && page * pageSize >= total) break;          // 按 total 拿全
+      }
+    } finally {
+      if (commitFn) await commitFn();
     }
     return { pages: page, added: totalAdded };
+  }
+
+  // 追加型合并会话（myTrades / marketHistory）：翻页期间 add() 只去重累积（不落盘不推送），commit() 才排序 + 落盘 + 推送一次。
+  // 曾每页各提交一次：市场数据 10 页 = 10 次整份落盘 + 10 条 12MB SSE，前端跟着整页重渲染 10 次。
+  // exist 在首轮从 state 取一次快照：这类 key 单飞（同一时间只有一轮在写），翻页期间不会被别人改。
+  function appender(load, norm, cmp, save) {
+    let p = null;
+    return {
+      async add(items) {
+        if (!Array.isArray(items) || !items.length) return 0;
+        if (!p) {
+          const { list, ctx } = await load();
+          p = { exist: list.slice(), ids: new Set(list.map((x) => String(x.id))), ctx: ctx, added: 0 };
+        }
+        const before = p.added;
+        for (const it of items) {
+          if (it.id == null || p.ids.has(String(it.id))) continue;
+          p.exist.push(norm(it, p.ctx));
+          p.ids.add(String(it.id));
+          p.added++;
+        }
+        return p.added - before;   // 本页新增数（syncList 增量停靠它判断）
+      },
+      async commit() {
+        if (!p || !p.added) return 0;
+        p.exist.sort(cmp);
+        await save(p.exist);
+        return p.added;
+      },
+    };
   }
 
   // 个人资料数据到达 → 提取所需字段存储
@@ -179,7 +222,7 @@ export function createCollector({ state, mteam, normalizers, stats }) {
   // ============ mytrades 翻页衔接（日常 1 页增量，首次 pageSize=200 翻全建库）============
   // mytrades 翻页衔接（日常 1 页增量，首次 pageSize=200 翻全建库）+ profile。
   async function ensureMyTrades(force) {
-    if (_myTradesPromise) return _myTradesPromise;
+    if (_myTradesPromise) return force ? rerunAfter(_myTradesPromise, () => ensureMyTrades(true)) : _myTradesPromise;
     if (!force && Date.now() - lastMyTradesFetchAt < MYORDERS_FETCH_COOLDOWN) return { ok: true, skipped: true };
     lastMyTradesFetchAt = Date.now();
     _myTradesPromise = (async () => {
@@ -187,7 +230,8 @@ export function createCollector({ state, mteam, normalizers, stats }) {
       try {
         const st = await state.getState();
         const ps = (st.buyHistory && st.buyHistory.length) ? 20 : 200;
-        const r = await syncList('/api/pt-card/market/myTrades', mergeTrades, ps, 'incremental');
+        const m = myTradesAppender();
+        const r = await syncList('/api/pt-card/market/myTrades', (items) => m.add(items), ps, 'incremental', null, () => m.commit());
         out.tradesAdded = r.added;
         console.log('[mcard] myTrades synced', r);
         try { await fetchProfile(); } catch (e) { console.warn('[mcard] profile fetch failed', e); }
@@ -198,40 +242,30 @@ export function createCollector({ state, mteam, normalizers, stats }) {
     return _myTradesPromise;
   }
 
-  // 按 id 增量合并进 buyHistory；side 由 sellerId/buyerId == 我的 id 判定；按 tradedAt 降序
-  async function mergeTrades(items) {
-    if (!Array.isArray(items) || !items.length) return 0;
-    const st = await state.getState();
-    const myId = (st.profile && st.profile.id != null) ? String(st.profile.id) : null;
-    const exist = (st.buyHistory || []).slice();
-    const existIds = new Set(exist.map((t) => String(t.id)));
-    let added = 0;
-    for (const it of items) {
-      if (it.id == null || existIds.has(String(it.id))) continue;
-      const side = (myId != null && String(it.sellerId) === myId) ? 'sell' : 'buy';
-      exist.push({
-        id: String(it.id),
-        side,
-        filmId: it.filmId || '',
-        filmName: it.filmName || '',
-        poster: it.poster || '',
-        rarity: it.rarity || '',
-        provenance: it.provenance || '',
-        title: it.title || '',
-        price: it.price != null ? String(it.price) : '',
-        buyerId: it.buyerId != null ? String(it.buyerId) : '',
-        sellerId: it.sellerId != null ? String(it.sellerId) : '',
-        tradedAt: it.tradedAt || '',
-        localTime: Date.now(),
-      });
-      existIds.add(String(it.id));
-      added++;
-    }
-    if (!added) return 0;
-    exist.sort((a, b) => (parseMtTime(b.tradedAt) || 0) - (parseMtTime(a.tradedAt) || 0));
-    await state.update({ buyHistory: exist });
-    return added;
-  }
+  // 按 id 增量合并进 buyHistory；side 由 sellerId == 我的 id 判定；按 tradedAt 降序。整轮翻页合并完才提交一次（见 appender）
+  const myTradesAppender = () => appender(
+    async () => {
+      const st = await state.getState();
+      return { list: st.buyHistory || [], ctx: (st.profile && st.profile.id != null) ? String(st.profile.id) : null };
+    },
+    (it, myId) => ({
+      id: String(it.id),
+      side: (myId != null && String(it.sellerId) === myId) ? 'sell' : 'buy',
+      filmId: it.filmId || '',
+      filmName: it.filmName || '',
+      poster: it.poster || '',
+      rarity: it.rarity || '',
+      provenance: it.provenance || '',
+      title: it.title || '',
+      price: it.price != null ? String(it.price) : '',
+      buyerId: it.buyerId != null ? String(it.buyerId) : '',
+      sellerId: it.sellerId != null ? String(it.sellerId) : '',
+      tradedAt: it.tradedAt || '',
+      localTime: Date.now(),
+    }),
+    (a, b) => (parseMtTime(b.tradedAt) || 0) - (parseMtTime(a.tradedAt) || 0),
+    (exist) => state.update({ buyHistory: exist }),
+  );
 
   // ============ 挂单记录：增量合并进 ordersAll（按记录id去重，status变化更新）============
   // 增量合并挂单记录进 ordersAll：按记录 id 去重；新 id 追加，已有 id 更新可变字段(status/price/lastModifiedDate)。
@@ -268,7 +302,7 @@ export function createCollector({ state, mteam, normalizers, stats }) {
 
   // myorders 每次翻页拿全（pageSize=200）+ profile。
   async function ensureMyOrders(force) {
-    if (_myOrdersPromise) return _myOrdersPromise;
+    if (_myOrdersPromise) return force ? rerunAfter(_myOrdersPromise, () => ensureMyOrders(true)) : _myOrdersPromise;
     if (!force && Date.now() - lastMyOrdersFetchAt < MYORDERS_FETCH_COOLDOWN) return { ok: true, skipped: true };
     lastMyOrdersFetchAt = Date.now();
     _myOrdersPromise = (async () => {
@@ -287,48 +321,34 @@ export function createCollector({ state, mteam, normalizers, stats }) {
 
   // ============ 市场成交历史：tradeHistory 直连翻页（首次全量 200 / 增量 50）============
   // 按 id 去重合并进 marketHistory（保留分析所需全字段）；按 tradedAt 降序。返回本页新增数。
-  async function mergeMarketHistory(items) {
-    if (!Array.isArray(items) || !items.length) return 0;
-    const st = await state.getState();
-    const exist = Array.isArray(st.marketHistory) ? st.marketHistory.slice() : [];
-    const existIds = {};
-    for (let i = 0; i < exist.length; i++) existIds[String(exist[i].id)] = 1;
-    let added = 0;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (it.id == null) continue;
-      const id = String(it.id);
-      if (existIds[id]) continue;
-      exist.push({
-        id: id,
-        buyerId: it.buyerId != null ? String(it.buyerId) : '',
-        sellerId: it.sellerId != null ? String(it.sellerId) : '',
-        filmId: it.filmId || '',
-        filmName: it.filmName || '',
-        rarity: it.rarity || '',
-        provenance: it.provenance || '',
-        title: it.title || '',
-        price: it.price != null ? String(it.price) : '',
-        fee: it.fee != null ? String(it.fee) : '',
-        cardId: it.cardId != null ? String(it.cardId) : '',
-        buyOrderId: (it.buyOrderId === null || it.buyOrderId === undefined) ? null : String(it.buyOrderId),
-        sellOrderId: (it.sellOrderId === null || it.sellOrderId === undefined) ? null : String(it.sellOrderId),
-        tradedAt: it.tradedAt || '',
-        poster: it.poster || '',
-        year: it.year || '',
-      });
-      existIds[id] = 1;
-      added++;
-    }
-    if (!added) return 0;
-    exist.sort(function (a, b) { return (parseMtTime(b.tradedAt) || 0) - (parseMtTime(a.tradedAt) || 0); });
-    await state.update({ marketHistory: exist });
-    return added;
-  }
+  // 按 id 去重合并进 marketHistory（保留分析所需全字段）；按 tradedAt 降序。整轮翻页合并完才提交一次（见 appender）
+  const marketHistoryAppender = () => appender(
+    async () => { const st = await state.getState(); return { list: Array.isArray(st.marketHistory) ? st.marketHistory : [], ctx: null }; },
+    (it) => ({
+      id: String(it.id),
+      buyerId: it.buyerId != null ? String(it.buyerId) : '',
+      sellerId: it.sellerId != null ? String(it.sellerId) : '',
+      filmId: it.filmId || '',
+      filmName: it.filmName || '',
+      rarity: it.rarity || '',
+      provenance: it.provenance || '',
+      title: it.title || '',
+      price: it.price != null ? String(it.price) : '',
+      fee: it.fee != null ? String(it.fee) : '',
+      cardId: it.cardId != null ? String(it.cardId) : '',
+      buyOrderId: (it.buyOrderId === null || it.buyOrderId === undefined) ? null : String(it.buyOrderId),
+      sellOrderId: (it.sellOrderId === null || it.sellOrderId === undefined) ? null : String(it.sellOrderId),
+      tradedAt: it.tradedAt || '',
+      poster: it.poster || '',
+      year: it.year || '',
+    }),
+    (a, b) => (parseMtTime(b.tradedAt) || 0) - (parseMtTime(a.tradedAt) || 0),
+    (exist) => state.update({ marketHistory: exist }),
+  );
 
   // 首次（marketHistory 空）→ pageSize=200 翻页至 total；之后 → pageSize=50 增量（日常 1 页）。
   async function ensureMarketData(force) {
-    if (_marketDataPromise) return _marketDataPromise;
+    if (_marketDataPromise) return force ? rerunAfter(_marketDataPromise, () => ensureMarketData(true)) : _marketDataPromise;
     if (!force && Date.now() - lastMarketDataFetchAt < MARKETDATA_FETCH_COOLDOWN) return { ok: true, skipped: true };
     lastMarketDataFetchAt = Date.now();
     _marketDataPromise = (async () => {
@@ -342,7 +362,8 @@ export function createCollector({ state, mteam, normalizers, stats }) {
           has = false;
         }
         const ps = has ? 50 : 200;
-        const r = await syncList('/api/pt-card/market/tradeHistory', mergeMarketHistory, ps, 'incremental');
+        const m = marketHistoryAppender();
+        const r = await syncList('/api/pt-card/market/tradeHistory', (items) => m.add(items), ps, 'incremental', null, () => m.commit());
         out.added = r.added;
         console.log('[mcard] marketHistory synced', r);
       } catch (e) { console.warn('[mcard] marketHistory fetch failed', e); out.ok = false; out.reason = String(e && e.message || e); }
@@ -402,7 +423,7 @@ export function createCollector({ state, mteam, normalizers, stats }) {
   // ============ 持有：inventory 直连（全量覆盖）+ 机制卡（mechanism/list 独立接口）============
   // inventory 直连：POST /api/pt-card/inventory，pageSize=200 一次拿全部持有（全量覆盖）。
   async function ensureInventoryData(force) {
-    if (_inventoryPromise) return _inventoryPromise;
+    if (_inventoryPromise) return force ? rerunAfter(_inventoryPromise, () => ensureInventoryData(true)) : _inventoryPromise;
     if (!force && Date.now() - lastInventoryFetchAt < INVENTORY_FETCH_COOLDOWN) return { ok: true, skipped: true };
     lastInventoryFetchAt = Date.now();
     _inventoryPromise = (async () => {
